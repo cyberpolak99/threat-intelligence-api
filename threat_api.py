@@ -1,13 +1,27 @@
 from flask import Flask, jsonify, request, abort, Response, send_file
 from flask_cors import CORS
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import os
 import logging
+import random
 import sqlite3
+import tempfile
+import threading
 from db_manager import DBManager
 from security import protected
 from bulk_processor import BulkIPProcessor
 from honeypot_feed import is_ip_in_honeypot, get_honeypot_details, get_all_honeypot_ips
+from threat_feed_scraper import ThreatFeedScraper
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 # Configure logging
 logging.basicConfig(
@@ -22,14 +36,11 @@ CORS(app, origins=["https://rapidapi.com", "https://threat-intelligence-api.onre
 # Initialize DB Manager
 db = DBManager(db_path=os.environ.get("DATABASE_URL", "data/cyber_shield.db"))
 
-import random
-from datetime import timedelta
-
 def migrate_sample_data():
     stats = db.get_stats()
     if stats['total_anomalies'] < 50:  # Upewnijmy się, że jest wystarczająco dużo danych
         logger.info("Baza danych ma mało danych. Generowanie bogatej historii dla Dashboardu (Social Proof)...")
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         
         ATTACKER_IPS = [
             "45.133.1.20", "185.220.101.5", "89.248.165.59", "193.32.162.87",
@@ -58,33 +69,132 @@ def migrate_sample_data():
             port = attack[4] if attack[4] else random.choice([21, 25, 3306, 5432, 8080, 3389])
             ip = random.choice(ATTACKER_IPS)
             
-            records.append({
-                "timestamp": ts, "src_ip": ip, "dst_ip": "10.0.0.1", "dst_port": port,
-                "protocol": random.choice(["TCP", "UDP"]), "type": attack[0], 
-                "severity": attack[2], "score": round(score, 4), 
-                "bytes": random.randint(100, 15000), "desc": attack[1], "label": 1
-            })
+            records.append((
+                ts.strftime("%Y-%m-%d %H:%M:%S"),
+                ip,
+                "10.0.0.1",
+                port,
+                random.choice(["TCP", "UDP"]),
+                attack[0],
+                attack[2],
+                round(score, 4),
+                random.randint(100, 15000),
+                attack[1],
+                1,
+            ))
             
         # Sortujemy chronologicznie (od najstarszych)
-        records.sort(key=lambda x: x["timestamp"])
-        
+        records.sort(key=lambda x: x[0])
+
+        placeholders = (
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s"
+            if db.is_postgres
+            else "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+        )
+        query = (
+            "INSERT INTO anomalies "
+            "(timestamp, src_ip, dst_ip, dst_port, protocol, type, severity, "
+            "score, bytes_transferred, description, label) "
+            f"VALUES ({placeholders})"
+        )
+
         with db._get_conn() as conn:
             cursor = conn.cursor()
-            query = """
-                INSERT INTO anomalies 
-                (timestamp, src_ip, dst_ip, dst_port, protocol, type, severity, score, bytes_transferred, description, label)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-            # Wstawiamy omijając standardową metodę db.log_anomaly dla szybkości i pełnej kontroli nad datą
-            for r in records:
-                cursor.execute(query, (
-                    r["timestamp"], r["src_ip"], r["dst_ip"], r["dst_port"], r["protocol"], 
-                    r["type"], r["severity"], r["score"], r["bytes"], r["desc"], r["label"]
-                ))
+            cursor.executemany(query, records)
             conn.commit()
         logger.info("Pomyślnie wygenerowano 200 realistycznych zdarzeń!")
 
 migrate_sample_data()
+
+
+# ─── Non-blocking periodic threat feed refresh (single-leader across workers) ───
+
+_refresh_state_lock = threading.Lock()
+_refresh_stop_event = threading.Event()
+_refresh_started = False
+_refresh_lock_file = None
+
+
+def _get_refresh_interval_seconds() -> int:
+    try:
+        return max(60, int(os.environ.get("FEED_REFRESH_INTERVAL_SECONDS", "21600")))
+    except ValueError:
+        return 21600
+
+
+def _acquire_refresh_lock() -> bool:
+    """Acquire a non-blocking OS file lock so only one worker refreshes feeds."""
+    global _refresh_lock_file
+    if _refresh_lock_file is not None:
+        return True
+
+    lock_path = os.environ.get(
+        "FEED_REFRESH_LOCK_PATH",
+        os.path.join(tempfile.gettempdir(), "threat_api_feed_refresh.lock"),
+    )
+    fh = None
+    try:
+        fh = open(lock_path, "a+")
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            fh.seek(0)
+            if os.path.getsize(lock_path) == 0:
+                fh.write("0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        _refresh_lock_file = fh
+        return True
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        return False
+
+
+def _feed_refresh_loop(interval_seconds: int):
+    """Run ThreatFeedScraper periodically without blocking app startup."""
+    while not _refresh_stop_event.is_set():
+        try:
+            scraper = ThreatFeedScraper(db=db)
+            scraper.scrape_all()
+        except Exception as err:
+            logger.warning(f"Background feed refresh failed: {err}")
+        if _refresh_stop_event.wait(interval_seconds):
+            break
+
+
+def start_background_feed_refresh() -> bool:
+    """Start daemon refresh thread once across all workers in this host."""
+    global _refresh_started
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if os.environ.get("ENABLE_FEED_REFRESH", "1") != "1":
+        return False
+
+    with _refresh_state_lock:
+        if _refresh_started:
+            return False
+        if not _acquire_refresh_lock():
+            logger.info("Feed refresh handled by another worker; skipping in this worker.")
+            return False
+        interval = _get_refresh_interval_seconds()
+        worker = threading.Thread(
+            target=_feed_refresh_loop,
+            args=(interval,),
+            name="ThreatFeedRefresher",
+            daemon=True,
+        )
+        worker.start()
+        _refresh_started = True
+        logger.info(f"Started background threat feed refresher (interval={interval}s).")
+        return True
+
+
+start_background_feed_refresh()
 
 # Auth is handled entirely by @protected in security.py.
 # RAPIDAPI_PROXY_SECRET and THREAT_API_KEYS are read from env there.

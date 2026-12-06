@@ -1,7 +1,10 @@
+import logging
 import sqlite3
 import os
 import re
 from datetime import datetime, timedelta
+
+logger = logging.getLogger("ThreatAPI.DB")
 
 # Try to import psycopg2 for Postgres support (optional but needed for Render/Docker)
 try:
@@ -194,29 +197,31 @@ class DBManager:
             return {"labels": [], "values": []}
 
     def get_threat_timeline(self, days=7):
-        """Threat counts per day for timeline visualization"""
+        """Threat counts per day for timeline visualization."""
         try:
+            days_int = max(1, int(days))
             with self._get_conn() as conn:
                 cursor = conn.cursor()
                 if self.is_postgres:
                     query = """
-                        SELECT date_trunc('day', timestamp) as day, COUNT(*) 
-                        FROM anomalies 
-                        WHERE timestamp >= CURRENT_DATE - INTERVAL '%s day'
+                        SELECT date_trunc('day', timestamp) as day, COUNT(*)
+                        FROM anomalies
+                        WHERE timestamp >= CURRENT_DATE - (%s * INTERVAL '1 day')
                         GROUP BY day ORDER BY day ASC
                     """
-                    cursor.execute(query % (days,))
+                    cursor.execute(query, (days_int,))
                 else:
                     query = """
-                        SELECT strftime('%Y-%m-%d', timestamp) as day, COUNT(*) 
-                        FROM anomalies 
-                        WHERE timestamp >= date('now', '-%s day')
+                        SELECT strftime('%Y-%m-%d', timestamp) as day, COUNT(*)
+                        FROM anomalies
+                        WHERE timestamp >= date('now', ?)
                         GROUP BY day ORDER BY day ASC
                     """
-                    cursor.execute(query % (days,))
+                    cursor.execute(query, (f"-{days_int} day",))
                 rows = cursor.fetchall()
                 return [{"date": str(row[0]).split()[0], "count": row[1]} for row in rows]
-        except Exception:
+        except Exception as err:
+            logger.exception("Failed to query threat timeline: %s", err)
             return []
 
     def get_anomalies_with_geo(self, limit=20, use_geo=False):

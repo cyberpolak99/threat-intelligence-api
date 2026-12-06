@@ -69,7 +69,7 @@ if ORACLE_HONEYPOT_URL:
             "name": "oracle_honeypot",
             "kind": "oracle_json",
             "url": ORACLE_HONEYPOT_URL,
-            "timeout": 5.0,
+            "timeout": (5.0, 20.0),
         }
     )
 
@@ -252,7 +252,8 @@ class ThreatFeedScraper:
 
     def _fetch_feed(self, feed: dict) -> list[dict]:
         """Download and normalize entries for any configured feed type."""
-        req_timeout = min(self.timeout, float(feed.get("timeout", self.timeout)))
+        feed_timeout = feed.get("timeout")
+        req_timeout = feed_timeout if feed_timeout is not None else self.timeout
         resp = requests.get(
             feed["url"],
             timeout=req_timeout,

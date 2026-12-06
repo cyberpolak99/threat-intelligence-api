@@ -1,3 +1,4 @@
+from contextlib import closing
 from flask import Flask, jsonify, request, abort, Response, send_file
 from flask_cors import CORS
 from datetime import datetime, timedelta, timezone
@@ -33,8 +34,17 @@ logger = logging.getLogger('ThreatAPI')
 app = Flask(__name__)
 CORS(app, origins=["https://rapidapi.com", "https://threat-intelligence-api.onrender.com", "http://localhost:3000"])
 
-# Initialize DB Manager
-db = DBManager(db_path=os.environ.get("DATABASE_URL", "data/cyber_shield.db"))
+# Initialize DB Manager with an absolute default SQLite path
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SQLITE_PATH = os.path.join(BASE_DIR, "data", "cyber_shield.db")
+db = DBManager(db_path=os.environ.get("DATABASE_URL", DEFAULT_SQLITE_PATH))
+
+
+def _get_db_target_label() -> str:
+    if db.is_postgres:
+        return "postgres"
+    db_path = getattr(db, "db_path", None)
+    return os.path.abspath(db_path) if db_path else "unknown"
 
 def migrate_sample_data():
     stats = db.get_stats()
@@ -98,13 +108,24 @@ def migrate_sample_data():
             f"VALUES ({placeholders})"
         )
 
-        with db._get_conn() as conn:
-            cursor = conn.cursor()
-            cursor.executemany(query, records)
-            conn.commit()
+        with closing(db._get_conn()) as conn:
+            try:
+                cursor = conn.cursor()
+                cursor.executemany(query, records)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         logger.info("Pomyślnie wygenerowano 200 realistycznych zdarzeń!")
 
 migrate_sample_data()
+logger.info(
+    "Startup DB ready: pid=%s, is_postgres=%s, db_path=%s, total_anomalies=%s",
+    os.getpid(),
+    db.is_postgres,
+    _get_db_target_label(),
+    db.get_stats().get("total_anomalies"),
+)
 
 
 # ─── Non-blocking periodic threat feed refresh (single-leader across workers) ───
@@ -155,8 +176,17 @@ def _acquire_refresh_lock() -> bool:
         return False
 
 
-def _feed_refresh_loop(interval_seconds: int):
+def _get_refresh_initial_delay_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("FEED_INITIAL_DELAY_SECONDS", "5")))
+    except ValueError:
+        return 5.0
+
+
+def _feed_refresh_loop(interval_seconds: int, initial_delay_seconds: float):
     """Run ThreatFeedScraper periodically without blocking app startup."""
+    if initial_delay_seconds > 0 and _refresh_stop_event.wait(initial_delay_seconds):
+        return
     while not _refresh_stop_event.is_set():
         try:
             scraper = ThreatFeedScraper(db=db)
@@ -182,15 +212,22 @@ def start_background_feed_refresh() -> bool:
             logger.info("Feed refresh handled by another worker; skipping in this worker.")
             return False
         interval = _get_refresh_interval_seconds()
+        initial_delay = _get_refresh_initial_delay_seconds()
         worker = threading.Thread(
             target=_feed_refresh_loop,
-            args=(interval,),
+            args=(interval, initial_delay),
             name="ThreatFeedRefresher",
             daemon=True,
         )
         worker.start()
         _refresh_started = True
-        logger.info(f"Started background threat feed refresher (interval={interval}s).")
+        logger.info(
+            "Started background threat feed refresher (pid=%s, db_path=%s, initial_delay=%ss, interval=%ss).",
+            os.getpid(),
+            _get_db_target_label(),
+            initial_delay,
+            interval,
+        )
         return True
 
 

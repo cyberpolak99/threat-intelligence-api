@@ -5,6 +5,7 @@ Pobiera publiczne, darmowe feedy reputacji IP (bez kluczy API)
 i zapisuje nowe zagrozenia do bazy danych (SQLite lub PostgreSQL).
 """
 
+from contextlib import closing
 from datetime import datetime, timezone
 import ipaddress
 import logging
@@ -113,10 +114,16 @@ class ThreatFeedScraper:
                 ips.append(ip_str)
         return ips
 
+    def _db_target_label(self) -> str:
+        if self.db.is_postgres:
+            return "postgres"
+        db_path = getattr(self.db, "db_path", None)
+        return os.path.abspath(db_path) if db_path else "unknown"
+
     def _get_today_existing_keys(self) -> set[tuple[str, str]]:
         """Return (src_ip, type) pairs already stored for the current UTC day."""
         try:
-            with self.db._get_conn() as conn:
+            with closing(self.db._get_conn()) as conn:
                 cursor = conn.cursor()
                 if self.db.is_postgres:
                     cursor.execute(
@@ -131,6 +138,18 @@ class ThreatFeedScraper:
         except Exception as err:
             logger.warning(f"Failed to query existing daily anomalies: {err}")
             return set()
+
+    def _count_total_anomalies(self) -> int | None:
+        """Count total rows in anomalies on a fresh connection."""
+        try:
+            with closing(self.db._get_conn()) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COUNT(*) FROM anomalies")
+                row = cursor.fetchone()
+                return int(row[0]) if row else 0
+        except Exception as err:
+            logger.warning(f"Failed to count total anomalies: {err}")
+            return None
 
     def _insert_records(self, records: list[tuple]) -> int:
         """Batch-insert anomaly tuples into SQLite or PostgreSQL."""
@@ -147,11 +166,24 @@ class ThreatFeedScraper:
             "score, bytes_transferred, description, label) "
             f"VALUES ({placeholders})"
         )
-        with self.db._get_conn() as conn:
-            cursor = conn.cursor()
-            cursor.executemany(query, records)
-            conn.commit()
-        return len(records)
+        with closing(self.db._get_conn()) as conn:
+            try:
+                cursor = conn.cursor()
+                cursor.executemany(query, records)
+                raw_rowcount = cursor.rowcount
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        affected = raw_rowcount if raw_rowcount is not None and raw_rowcount >= 0 else len(records)
+        logger.info(
+            "Batch insert committed: pid=%s, attempted=%s, rowcount=%s, db_path=%s",
+            os.getpid(),
+            len(records),
+            raw_rowcount,
+            self._db_target_label(),
+        )
+        return affected
 
     def _fetch_feed(self, feed: dict) -> list[str]:
         """Download and parse a single public threat feed with strict timeout."""
@@ -235,12 +267,18 @@ class ThreatFeedScraper:
                 if feed_info.get("status") == "ok":
                     feed_info["inserted"] = 0
 
+        db_total_after = self._count_total_anomalies()
+        self.stats["db_total_after"] = db_total_after
+
         logger.info(
-            "Feed refresh complete: scraped=%s, new=%s, skipped=%s, errors=%s",
+            "Feed refresh complete: pid=%s, db_path=%s, scraped=%s, new=%s, skipped=%s, errors=%s, db_total_after=%s",
+            os.getpid(),
+            self._db_target_label(),
             self.stats["scraped"],
             self.stats["new"],
             self.stats["skipped_existing"],
             self.stats["errors"],
+            db_total_after,
         )
         return self.stats
 

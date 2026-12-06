@@ -17,9 +17,24 @@ from db_manager import DBManager
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ThreatScraper")
 
+ORACLE_HONEYPOT_URL = os.environ.get(
+    "ORACLE_HONEYPOT_FEED_URL",
+    "http://152.70.187.219:5000/api/anomalies",
+).strip()
+
+ORACLE_SERVICE_MAP = {
+    "telnet": ("TELNET_BRUTE", 23, "HIGH", 0.90),
+    "smb": ("SMB_SCAN", 445, "CRITICAL", 0.95),
+    "ssh": ("SSH_BRUTE_FORCE", 22, "HIGH", 0.90),
+    "rdp": ("RDP_BRUTE_FORCE", 3389, "HIGH", 0.90),
+    "https": ("WEB_EXPLOIT", 443, "HIGH", 0.90),
+    "http": ("WEB_EXPLOIT", 80, "HIGH", 0.90),
+}
+
 PUBLIC_THREAT_FEEDS = [
     {
         "name": "feodotracker",
+        "kind": "text_ip_list",
         "url": "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
         "threat_type": "MALWARE_C2",
         "severity": "CRITICAL",
@@ -29,6 +44,7 @@ PUBLIC_THREAT_FEEDS = [
     },
     {
         "name": "emerging_threats",
+        "kind": "text_ip_list",
         "url": "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
         "threat_type": "COMPROMISED_IP",
         "severity": "HIGH",
@@ -38,6 +54,7 @@ PUBLIC_THREAT_FEEDS = [
     },
     {
         "name": "blocklist_de_ssh",
+        "kind": "text_ip_list",
         "url": "https://lists.blocklist.de/lists/ssh.txt",
         "threat_type": "SSH_BRUTE_FORCE",
         "severity": "HIGH",
@@ -46,6 +63,15 @@ PUBLIC_THREAT_FEEDS = [
         "description": "Blocklist.de active SSH attacker IP",
     },
 ]
+if ORACLE_HONEYPOT_URL:
+    PUBLIC_THREAT_FEEDS.append(
+        {
+            "name": "oracle_honeypot",
+            "kind": "oracle_json",
+            "url": ORACLE_HONEYPOT_URL,
+            "timeout": 5.0,
+        }
+    )
 
 
 def _env_int(name: str, default: int) -> int:
@@ -94,25 +120,64 @@ class ThreatFeedScraper:
         }
 
     @staticmethod
-    def _parse_ip_list(raw_text: str) -> list[str]:
+    def _parse_global_ip(raw_ip: str) -> str | None:
+        """Validate and normalize a single publicly routable IP address."""
+        if not raw_ip:
+            return None
+        try:
+            ip_obj = ipaddress.ip_address(str(raw_ip).strip())
+        except ValueError:
+            return None
+        return str(ip_obj) if ip_obj.is_global else None
+
+    @classmethod
+    def _parse_ip_list(cls, raw_text: str) -> list[str]:
         """Extract unique, publicly routable IP addresses from a line-based feed."""
         ips: list[str] = []
         seen: set[str] = set()
         for raw_line in raw_text.splitlines():
             line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
-            if not line:
-                continue
-            try:
-                ip_obj = ipaddress.ip_address(line)
-            except ValueError:
-                continue
-            if not ip_obj.is_global:
-                continue
-            ip_str = str(ip_obj)
-            if ip_str not in seen:
+            ip_str = cls._parse_global_ip(line)
+            if ip_str and ip_str not in seen:
                 seen.add(ip_str)
                 ips.append(ip_str)
         return ips
+
+    @classmethod
+    def _parse_oracle_anomalies(cls, payload: dict) -> list[dict]:
+        """Extract confirmed (label == 1) global-IP honeypot hits from Oracle JSON."""
+        entries: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for item in payload.get("data") or []:
+            if item.get("label") != 1:
+                continue
+            ip_str = cls._parse_global_ip(item.get("src_ip", ""))
+            if not ip_str:
+                continue
+            raw_desc = str(item.get("description") or "Honeypot hit").strip()
+            desc_lower = raw_desc.lower()
+            threat_type, dst_port, severity, score = ("HONEYPOT_HIT", None, "HIGH", 0.90)
+            for token, meta in ORACLE_SERVICE_MAP.items():
+                if token in desc_lower:
+                    threat_type, dst_port, severity, score = meta
+                    break
+            key = (ip_str, threat_type)
+            if key in seen:
+                continue
+            seen.add(key)
+            country = str(item.get("country_code") or "").strip()
+            suffix = f", {country}" if country else ""
+            entries.append(
+                {
+                    "ip": ip_str,
+                    "threat_type": threat_type,
+                    "dst_port": dst_port,
+                    "severity": severity,
+                    "score": score,
+                    "description": f"CyberShield Oracle Honeypot ({raw_desc}{suffix})",
+                }
+            )
+        return entries
 
     def _db_target_label(self) -> str:
         if self.db.is_postgres:
@@ -185,15 +250,28 @@ class ThreatFeedScraper:
         )
         return affected
 
-    def _fetch_feed(self, feed: dict) -> list[str]:
-        """Download and parse a single public threat feed with strict timeout."""
+    def _fetch_feed(self, feed: dict) -> list[dict]:
+        """Download and normalize entries for any configured feed type."""
+        req_timeout = min(self.timeout, float(feed.get("timeout", self.timeout)))
         resp = requests.get(
             feed["url"],
-            timeout=self.timeout,
+            timeout=req_timeout,
             headers={"User-Agent": "CyberShield-ThreatScraper/1.0"},
         )
         resp.raise_for_status()
-        return self._parse_ip_list(resp.text)
+        if feed.get("kind") == "oracle_json":
+            return self._parse_oracle_anomalies(resp.json())
+        return [
+            {
+                "ip": ip_str,
+                "threat_type": feed["threat_type"],
+                "dst_port": feed.get("dst_port"),
+                "severity": feed["severity"],
+                "score": feed["score"],
+                "description": feed["description"],
+            }
+            for ip_str in self._parse_ip_list(resp.text)
+        ]
 
     def scrape_all(self) -> dict:
         """Fetch all configured feeds and persist unique entries for today."""
@@ -206,7 +284,7 @@ class ThreatFeedScraper:
         for feed in self.feeds:
             name = feed["name"]
             try:
-                all_ips = self._fetch_feed(feed)
+                all_entries = self._fetch_feed(feed)
             except Exception as err:
                 self.stats["errors"] += 1
                 self.stats["by_feed"][name] = {
@@ -218,15 +296,14 @@ class ThreatFeedScraper:
                 logger.warning(f"Feed '{name}' failed: {err}")
                 continue
 
-            selected_ips = all_ips[: self.max_per_feed] if self.max_per_feed else all_ips
-            self.stats["scraped"] += len(all_ips)
+            selected = all_entries[: self.max_per_feed] if self.max_per_feed else all_entries
+            self.stats["scraped"] += len(all_entries)
 
             inserted_for_feed = 0
             skipped_for_feed = 0
-            threat_type = feed["threat_type"]
 
-            for ip_str in selected_ips:
-                key = (ip_str, threat_type)
+            for entry in selected:
+                key = (entry["ip"], entry["threat_type"])
                 if key in existing_today:
                     skipped_for_feed += 1
                     continue
@@ -234,15 +311,15 @@ class ThreatFeedScraper:
                 pending_records.append(
                     (
                         now_str,
-                        ip_str,
+                        entry["ip"],
                         "10.0.0.1",
-                        feed.get("dst_port"),
+                        entry.get("dst_port"),
                         "TCP",
-                        threat_type,
-                        feed["severity"],
-                        feed["score"],
+                        entry["threat_type"],
+                        entry["severity"],
+                        entry["score"],
                         0,
-                        feed["description"],
+                        entry["description"],
                         1,
                     )
                 )
@@ -251,8 +328,8 @@ class ThreatFeedScraper:
             self.stats["skipped_existing"] += skipped_for_feed
             self.stats["by_feed"][name] = {
                 "status": "ok",
-                "fetched": len(all_ips),
-                "selected": len(selected_ips),
+                "fetched": len(all_entries),
+                "selected": len(selected),
                 "inserted": inserted_for_feed,
                 "skipped_existing": skipped_for_feed,
             }

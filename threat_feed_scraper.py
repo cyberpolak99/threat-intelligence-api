@@ -116,7 +116,7 @@ class ThreatFeedScraper:
 
     def _db_target_label(self) -> str:
         if self.db.is_postgres:
-            return "postgres"
+            return "postgresql"
         db_path = getattr(self.db, "db_path", None)
         return os.path.abspath(db_path) if db_path else "unknown"
 
@@ -177,7 +177,7 @@ class ThreatFeedScraper:
                 raise
         affected = raw_rowcount if raw_rowcount is not None and raw_rowcount >= 0 else len(records)
         logger.info(
-            "Batch insert committed: pid=%s, attempted=%s, rowcount=%s, db_path=%s",
+            "Batch insert committed: pid=%s, attempted=%s, rowcount=%s, db_target=%s",
             os.getpid(),
             len(records),
             raw_rowcount,
@@ -271,7 +271,7 @@ class ThreatFeedScraper:
         self.stats["db_total_after"] = db_total_after
 
         logger.info(
-            "Feed refresh complete: pid=%s, db_path=%s, scraped=%s, new=%s, skipped=%s, errors=%s, db_total_after=%s",
+            "Feed refresh complete: pid=%s, db_target=%s, scraped=%s, new=%s, skipped=%s, errors=%s, db_total_after=%s",
             os.getpid(),
             self._db_target_label(),
             self.stats["scraped"],

@@ -15,6 +15,11 @@ from honeypot_feed import is_ip_in_honeypot, get_honeypot_details, get_all_honey
 from threat_feed_scraper import ThreatFeedScraper
 
 try:
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    RealDictCursor = None
+
+try:
     import fcntl
 except ImportError:
     fcntl = None
@@ -42,7 +47,7 @@ db = DBManager(db_path=os.environ.get("DATABASE_URL", DEFAULT_SQLITE_PATH))
 
 def _get_db_target_label() -> str:
     if db.is_postgres:
-        return "postgres"
+        return "postgresql"
     db_path = getattr(db, "db_path", None)
     return os.path.abspath(db_path) if db_path else "unknown"
 
@@ -120,7 +125,7 @@ def migrate_sample_data():
 
 migrate_sample_data()
 logger.info(
-    "Startup DB ready: pid=%s, is_postgres=%s, db_path=%s, total_anomalies=%s",
+    "Startup DB ready: pid=%s, is_postgres=%s, db_target=%s, total_anomalies=%s",
     os.getpid(),
     db.is_postgres,
     _get_db_target_label(),
@@ -222,7 +227,7 @@ def start_background_feed_refresh() -> bool:
         worker.start()
         _refresh_started = True
         logger.info(
-            "Started background threat feed refresher (pid=%s, db_path=%s, initial_delay=%ss, interval=%ss).",
+            "Started background threat feed refresher (pid=%s, db_target=%s, initial_delay=%ss, interval=%ss).",
             os.getpid(),
             _get_db_target_label(),
             initial_delay,
@@ -359,10 +364,19 @@ MAX_CONTENT_LENGTH = 5 * 1024 * 1024
 MAX_ROWS = 2000
 
 def get_db_connection():
-    """Returns a standalone SQLite connection"""
+    """Returns a standalone SQLite or PostgreSQL connection."""
+    if db.is_postgres:
+        return db._get_conn()
     conn = sqlite3.connect(db.db_path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _dict_cursor(conn):
+    """Return a cursor whose rows support column-name lookup on both engines."""
+    if db.is_postgres and RealDictCursor is not None:
+        return conn.cursor(cursor_factory=RealDictCursor)
+    return conn.cursor()
 
 # ─── Honeypot scoring constants ─────────────────────────────────────────────
 # When IP is in honeypot AND has external feed data → boost risk level.
@@ -393,9 +407,13 @@ def lookup_ip_internal(ip_addr: str) -> dict:
             # If not an IP and cannot be resolved
             return {'ti_score': 0, 'risk_level': 'invalid', 'sources': '', 'seen_in_honeypot': 0}
     try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM anomalies WHERE src_ip = ?", (ip_addr,))
+        placeholder = "%s" if db.is_postgres else "?"
+        with closing(get_db_connection()) as conn:
+            cursor = _dict_cursor(conn)
+            cursor.execute(
+                f"SELECT * FROM anomalies WHERE src_ip = {placeholder}",
+                (ip_addr,),
+            )
             matches = [dict(row) for row in cursor.fetchall()]
             severity_map = {"CRITICAL": 100, "HIGH": 80, "MEDIUM": 50, "LOW": 20}
             reverse_map = {100: "critical", 80: "high", 50: "medium", 20: "low"}
@@ -501,31 +519,40 @@ def get_port_stats():
     try:
         limit = request.args.get('limit', 10, type=int)
         limit = max(1, min(limit, 50))
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
+        limit_placeholder = "%s" if db.is_postgres else "?"
+        with closing(get_db_connection()) as conn:
+            cursor = _dict_cursor(conn)
             # Try honeypot_hits table first
             try:
-                cursor.execute("""
+                cursor.execute(
+                    f"""
                     SELECT dst_port, COUNT(*) as hit_count
                     FROM honeypot_hits
                     WHERE dst_port IS NOT NULL
                     GROUP BY dst_port
                     ORDER BY hit_count DESC
-                    LIMIT ?
-                """, (limit,))
+                    LIMIT {limit_placeholder}
+                    """,
+                    (limit,),
+                )
                 rows = cursor.fetchall()
             except Exception:
+                if db.is_postgres:
+                    conn.rollback()
                 rows = []
             # Fallback: use anomalies table if honeypot_hits is empty
             if not rows:
-                cursor.execute("""
+                cursor.execute(
+                    f"""
                     SELECT dst_port, COUNT(*) as hit_count
                     FROM anomalies
                     WHERE dst_port IS NOT NULL
                     GROUP BY dst_port
                     ORDER BY hit_count DESC
-                    LIMIT ?
-                """, (limit,))
+                    LIMIT {limit_placeholder}
+                    """,
+                    (limit,),
+                )
                 rows = cursor.fetchall()
         total = sum(r['hit_count'] for r in rows) if rows else 0
         port_data = [

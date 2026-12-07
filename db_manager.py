@@ -75,6 +75,7 @@ class DBManager:
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_timestamp ON anomalies(timestamp)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_src ON anomalies(src_ip)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_severity_ts ON anomalies(severity, timestamp)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_blocks_ip ON blocks(ip)')
             
             # WAL mode
@@ -117,6 +118,7 @@ class DBManager:
                 ''')
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(timestamp)')
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_sip ON anomalies(src_ip)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_anomalies_severity_ts_pg ON anomalies(severity, timestamp)')
                 cursor.execute('CREATE INDEX IF NOT EXISTS idx_blocks_ip_pg ON blocks(ip)')
             conn.commit()
 

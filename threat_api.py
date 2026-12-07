@@ -393,6 +393,211 @@ def _elevate_risk(current: str, minimum: str) -> str:
 
 import socket
 import ipaddress
+import time
+
+_SEVERITY_BASE_SCORE = {
+    "CRITICAL": 65,
+    "HIGH": 45,
+    "MEDIUM": 25,
+    "LOW": 10,
+}
+_SEVERITY_RANK = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+}
+_BLOCKLIST_SEVERITY_FILTERS = {
+    "CRITICAL": ("CRITICAL",),
+    "HIGH": ("CRITICAL", "HIGH"),
+    "MEDIUM": ("CRITICAL", "HIGH", "MEDIUM"),
+    "ALL": (),
+}
+_BLOCKLIST_CACHE_TTL = 300
+_blocklist_cache: dict = {}
+_blocklist_cache_lock = threading.Lock()
+
+
+def clear_blocklist_cache() -> None:
+    """Clear the in-memory blocklist cache (primarily for tests)."""
+    with _blocklist_cache_lock:
+        _blocklist_cache.clear()
+
+
+def _parse_timestamp_utc(value) -> datetime | None:
+    """Parse SQLite string or PostgreSQL datetime into an aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _format_timestamp_iso(value) -> str | None:
+    dt = _parse_timestamp_utc(value)
+    if dt is not None:
+        return dt.isoformat()
+    return str(value) if value is not None else None
+
+
+def _extract_source_label(description: str | None, threat_type: str | None) -> str:
+    desc = (description or "").strip()
+    desc_lower = desc.lower()
+    if "cybershield oracle honeypot" in desc_lower:
+        return "CyberShield Oracle Honeypot"
+    if "feodo tracker" in desc_lower:
+        return "Abuse.ch Feodo Tracker"
+    if "emerging threats" in desc_lower:
+        return "Emerging Threats"
+    if "blocklist.de" in desc_lower:
+        return "Blocklist.de"
+    if desc:
+        return desc
+    return (threat_type or "Unknown").strip() or "Unknown"
+
+
+def _compute_ip_reputation(ip_str: str) -> dict:
+    """Compute risk score and metadata for a validated global IP from anomalies."""
+    placeholder = "%s" if db.is_postgres else "?"
+    with closing(get_db_connection()) as conn:
+        cursor = _dict_cursor(conn)
+        cursor.execute(
+            f"""
+            SELECT timestamp, type, severity, score, description
+            FROM anomalies
+            WHERE src_ip = {placeholder}
+            ORDER BY timestamp ASC
+            """,
+            (ip_str,),
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    if not rows:
+        return {
+            "status": "success",
+            "ip_address": ip_str,
+            "ip": ip_str,
+            "is_malicious": False,
+            "is_private": False,
+            "risk_score": 0,
+            "recommendation": "allow",
+            "highest_severity": "NONE",
+            "honeypot_confirmed": False,
+            "categories": [],
+            "sources": [],
+            "hit_count": 0,
+            "first_seen": None,
+            "last_seen": None,
+            "ti_score": 0.0,
+            "risk_level": "none",
+            "seen_in_honeypot": 0,
+            "honeypot_details": {},
+        }
+
+    highest_severity = "LOW"
+    highest_rank = 0
+    honeypot_confirmed = False
+    categories: list[str] = []
+    sources: list[str] = []
+    seen_cats: set[str] = set()
+    seen_sources: set[str] = set()
+    parsed_times: list[datetime] = []
+
+    for row in rows:
+        sev = str(row.get("severity") or "LOW").upper()
+        rank = _SEVERITY_RANK.get(sev, 1)
+        if rank > highest_rank:
+            highest_rank = rank
+            highest_severity = sev if sev in _SEVERITY_BASE_SCORE else "LOW"
+
+        cat = str(row.get("type") or "").strip()
+        if cat and cat not in seen_cats:
+            seen_cats.add(cat)
+            categories.append(cat)
+
+        desc = str(row.get("description") or "")
+        if "cybershield oracle honeypot" in desc.lower() or "honeypot" in cat.lower():
+            honeypot_confirmed = True
+
+        src_label = _extract_source_label(desc, cat)
+        if src_label and src_label not in seen_sources:
+            seen_sources.add(src_label)
+            sources.append(src_label)
+
+        dt = _parse_timestamp_utc(row.get("timestamp"))
+        if dt is not None:
+            parsed_times.append(dt)
+
+    hit_count = len(rows)
+    base_score = _SEVERITY_BASE_SCORE.get(highest_severity, 10)
+
+    freshness_bonus = 0
+    if parsed_times:
+        latest_dt = max(parsed_times)
+        earliest_dt = min(parsed_times)
+        first_seen = earliest_dt.isoformat()
+        last_seen = latest_dt.isoformat()
+        age = datetime.now(timezone.utc) - latest_dt
+        if age <= timedelta(hours=24):
+            freshness_bonus = 20
+        elif age <= timedelta(days=7):
+            freshness_bonus = 10
+        elif age <= timedelta(days=30):
+            freshness_bonus = 5
+    else:
+        first_seen = _format_timestamp_iso(rows[0].get("timestamp"))
+        last_seen = _format_timestamp_iso(rows[-1].get("timestamp"))
+
+    honeypot_bonus = 10 if honeypot_confirmed else 0
+    hit_bonus = min((hit_count - 1) * 5, 15)
+    risk_score = min(base_score + freshness_bonus + honeypot_bonus + hit_bonus, 100)
+
+    if risk_score >= 60:
+        recommendation = "block"
+    elif risk_score >= 25:
+        recommendation = "challenge"
+    else:
+        recommendation = "allow"
+
+    is_malicious = risk_score >= 25
+    details = get_honeypot_details(ip_str) if honeypot_confirmed else {}
+
+    return {
+        "status": "success",
+        "ip_address": ip_str,
+        "ip": ip_str,
+        "is_malicious": is_malicious,
+        "is_private": False,
+        "risk_score": risk_score,
+        "recommendation": recommendation,
+        "highest_severity": highest_severity,
+        "honeypot_confirmed": honeypot_confirmed,
+        "categories": categories,
+        "sources": sources,
+        "hit_count": hit_count,
+        "first_seen": first_seen,
+        "last_seen": last_seen,
+        "ti_score": round(risk_score / 100.0, 4),
+        "risk_level": highest_severity.lower(),
+        "seen_in_honeypot": 1 if honeypot_confirmed else 0,
+        "honeypot_details": details,
+    }
+
 
 def lookup_ip_internal(ip_addr: str) -> dict:
     """Internal business logic for IP lookup without HTTP overhead. Supports domain resolution."""
@@ -451,20 +656,161 @@ def lookup_ip_internal(ip_addr: str) -> dict:
 @app.route('/api/check/<ip_addr>', methods=['GET'])
 @protected
 def check_ip(ip_addr):
-    res = lookup_ip_internal(ip_addr)
-    if res['risk_level'] in ['invalid', 'error']:
-        return jsonify({"error": "Invalid IP format"}), 400
-    
-    details = get_honeypot_details(ip_addr) if res['seen_in_honeypot'] else {}
-    return jsonify({
-        'ip': ip_addr,
-        'is_malicious': res['risk_level'] not in ['none', 'invalid'],
-        'ti_score': res['ti_score'],
-        'risk_level': res['risk_level'],
-        'sources': res['sources'],
-        'seen_in_honeypot': res['seen_in_honeypot'],
-        'honeypot_details': details,
-    })
+    try:
+        ip_obj = ipaddress.ip_address(ip_addr.strip())
+    except ValueError:
+        return jsonify({
+            "status": "error",
+            "message": "Invalid IP address",
+            "error": "Invalid IP format",
+        }), 400
+
+    ip_norm = str(ip_obj)
+    if not ip_obj.is_global:
+        return jsonify({
+            "status": "success",
+            "ip_address": ip_norm,
+            "ip": ip_norm,
+            "is_malicious": False,
+            "is_private": True,
+            "risk_score": 0,
+            "recommendation": "allow",
+            "highest_severity": "NONE",
+            "honeypot_confirmed": False,
+            "categories": [],
+            "sources": [],
+            "hit_count": 0,
+            "first_seen": None,
+            "last_seen": None,
+            "ti_score": 0.0,
+            "risk_level": "none",
+            "seen_in_honeypot": 0,
+            "honeypot_details": {},
+        })
+
+    try:
+        return jsonify(_compute_ip_reputation(ip_norm))
+    except Exception as err:
+        logger.error(f"IP reputation check failed for {ip_norm}: {err}")
+        abort(500)
+
+
+@app.route('/api/blocklist.txt', methods=['GET'])
+@protected
+def get_blocklist_txt():
+    """Return newline-delimited IP blocklist in plain or nginx format with 300s cache."""
+    raw_sev = (request.args.get("severity") or "HIGH").strip().upper()
+    severity_key = raw_sev if raw_sev in _BLOCKLIST_SEVERITY_FILTERS else "HIGH"
+
+    try:
+        days = int(request.args.get("days", 14))
+    except (TypeError, ValueError):
+        days = 14
+    days = max(1, min(days, 90))
+
+    try:
+        limit = int(request.args.get("limit", 1000))
+    except (TypeError, ValueError):
+        limit = 1000
+    limit = max(1, min(limit, 5000))
+
+    raw_source = (request.args.get("source") or "all").strip().lower()
+    source_key = "honeypot" if raw_source == "honeypot" else "all"
+
+    raw_fmt = (request.args.get("format") or "plain").strip().lower()
+    fmt = "nginx" if raw_fmt == "nginx" else "plain"
+
+    include_header = (request.args.get("header") or "1").strip() != "0"
+
+    cache_key = (_get_db_target_label(), severity_key, days, limit, source_key, fmt, include_header)
+    now_mono = time.monotonic()
+    with _blocklist_cache_lock:
+        cached = _blocklist_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _BLOCKLIST_CACHE_TTL:
+            return Response(
+                cached[1],
+                mimetype="text/plain; charset=utf-8",
+                headers={"Cache-Control": "public, max-age=300"},
+            )
+
+    placeholder = "%s" if db.is_postgres else "?"
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff_param = cutoff_dt if db.is_postgres else cutoff_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    conditions = [f"src_ip IS NOT NULL", f"timestamp >= {placeholder}"]
+    params: list = [cutoff_param]
+
+    sev_values = _BLOCKLIST_SEVERITY_FILTERS[severity_key]
+    if sev_values:
+        sev_placeholders = ", ".join([placeholder] * len(sev_values))
+        conditions.append(f"UPPER(COALESCE(severity, '')) IN ({sev_placeholders})")
+        params.extend(sev_values)
+
+    if source_key == "honeypot":
+        conditions.append(
+            f"(LOWER(COALESCE(description, '')) LIKE {placeholder} "
+            "OR UPPER(COALESCE(type, '')) = 'HONEYPOT_HIT')"
+        )
+        params.append("%cybershield oracle honeypot%")
+
+    where_sql = " AND ".join(conditions)
+    params.append(limit)
+
+    try:
+        with closing(get_db_connection()) as conn:
+            cursor = _dict_cursor(conn)
+            cursor.execute(
+                f"""
+                SELECT src_ip, MAX(timestamp) AS latest_ts
+                FROM anomalies
+                WHERE {where_sql}
+                GROUP BY src_ip
+                ORDER BY latest_ts DESC
+                LIMIT {placeholder}
+                """,
+                tuple(params),
+            )
+            rows = cursor.fetchall()
+    except Exception as err:
+        logger.error(f"Blocklist query failed: {err}")
+        abort(500)
+
+    ips: list[str] = []
+    seen_ips: set[str] = set()
+    for row in rows:
+        raw_ip = row["src_ip"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
+        try:
+            ip_obj = ipaddress.ip_address(str(raw_ip).strip())
+        except ValueError:
+            continue
+        if not ip_obj.is_global:
+            continue
+        ip_norm = str(ip_obj)
+        if ip_norm not in seen_ips:
+            seen_ips.add(ip_norm)
+            ips.append(ip_norm)
+
+    lines: list[str] = []
+    if include_header:
+        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.extend([
+            "# CyberShield Threat Intelligence Blocklist",
+            f"# Generated: {generated_at}",
+            f"# Filter: severity={severity_key}, days={days}, source={source_key}, count={len(ips)}",
+        ])
+
+    for ip_str in ips:
+        lines.append(f"deny {ip_str};" if fmt == "nginx" else ip_str)
+
+    body = "\n".join(lines) + ("\n" if lines else "")
+    with _blocklist_cache_lock:
+        _blocklist_cache[cache_key] = (time.monotonic(), body)
+
+    return Response(
+        body,
+        mimetype="text/plain; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 @app.route('/api/honeypot-feed', methods=['GET'])
 @protected
